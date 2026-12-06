@@ -17,59 +17,66 @@ DATE_PATTERN = (
     r"|\d{1,2}\s+[a-záéíóú]+\s+\d{4}"
 )
 
-# Detecta encabezados como:
-# Torre Desafío y chapas v86 · 11 nov 2026
-HEADING_PATTERN = re.compile(
-    rf"^(?P<title>.{{1,180}}?)\s+"
-    rf"v\s*(?P<version>\d+)\s*[·|—-]\s*"
-    rf"(?P<date>{DATE_PATTERN})\s*$",
-    re.IGNORECASE | re.MULTILINE
+# Reconoce v86, v1.0, v1.10, etc.
+META_PATTERN = re.compile(
+    rf"^(?P<title>.*?)\bv(?P<version>\d+(?:\.\d+)*)"
+    rf"\s*[·|—-]\s*(?P<date>{DATE_PATTERN})\s*$",
+    re.IGNORECASE
 )
+
+
+def version_key(version):
+    """
+    Versiones antiguas: v86, v99.
+    Versiones nuevas: v1.0, v1.1, v1.10.
+    La nueva numeración comienza después de la antigua.
+    """
+    parts = tuple(int(x) for x in str(version).split("."))
+
+    if len(parts) == 1 and parts[0] >= 10:
+        return (0, parts[0], 0, 0, 0)
+
+    return (1, *parts, 0, 0, 0)[:5]
 
 
 def read_updates():
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page(locale="es-ES")
-        page.goto(URL, wait_until="domcontentloaded", timeout=90000)
-        page.wait_for_timeout(5000)
 
-        buttons = page.locator("button")
-        clicked = False
-
-        for i in range(min(buttons.count(), 100)):
-            button = buttons.nth(i)
-            try:
-                label = button.inner_text(timeout=1000).strip()
-                if "novedades" in label.lower():
-                    button.click(timeout=5000)
-                    clicked = True
-                    break
-            except Exception:
-                continue
-
-        if not clicked:
-            try:
-                page.get_by_text(
-                    re.compile("Novedades", re.I)
-                ).first.click(timeout=7000)
-                clicked = True
-            except Exception:
-                pass
-
-        if not clicked:
-            browser.close()
-            raise RuntimeError(
-                "No he encontrado el botón Novedades."
+        try:
+            page.goto(
+                URL,
+                wait_until="domcontentloaded",
+                timeout=90000
             )
 
-        page.wait_for_timeout(1500)
-        body = page.locator("body").inner_text(timeout=10000)
-        browser.close()
+            page.wait_for_timeout(5000)
+
+            # Nuevo selector confirmado mediante el HTML.
+            button = page.locator("#btnNews")
+
+            if button.count() == 0:
+                raise RuntimeError(
+                    "No encuentro el botón #btnNews."
+                )
+
+            button.click(timeout=10000)
+            page.wait_for_timeout(2000)
+
+            body = page.locator("body").inner_text(
+                timeout=15000
+            )
+
+        finally:
+            browser.close()
 
     marker = body.lower().rfind("novedades")
+
     if marker < 0:
-        raise RuntimeError("No he encontrado el contenido de Novedades.")
+        raise RuntimeError(
+            "No encuentro el apartado de Novedades."
+        )
 
     notes = body[marker + len("novedades"):].strip()
 
@@ -79,36 +86,67 @@ def read_updates():
         "\nCerrar"
     ):
         pos = notes.lower().find(stop_text.lower())
+
         if pos >= 0:
             notes = notes[:pos].strip()
 
     notes = re.sub(r"\n{3,}", "\n\n", notes).strip()
 
-    headings = list(HEADING_PATTERN.finditer(notes))
+    # Buscar encabezados línea por línea.
+    lines = notes.splitlines(keepends=True)
+
+    headings = []
+    offset = 0
+
+    for index, line in enumerate(lines):
+        clean = line.strip()
+        match = META_PATTERN.match(clean)
+
+        if match:
+            title = match.group("title").strip()
+            heading_start = offset
+
+            # En V1.0 el título puede estar en la línea anterior.
+            if not title and index > 0:
+                previous_line = lines[index - 1].strip()
+
+                if previous_line and not previous_line.startswith("•"):
+                    title = previous_line
+                    heading_start = (
+                        offset - len(lines[index - 1])
+                    )
+
+            if not title:
+                title = f"PokéTile v{match.group('version')}"
+
+            headings.append({
+                "start": heading_start,
+                "end": offset + len(line),
+                "version": match.group("version"),
+                "title": title,
+                "date": match.group("date")
+            })
+
+        offset += len(line)
 
     if not headings:
         raise RuntimeError(
-            "No he podido separar las novedades por versión. "
-            "No publicaré un mensaje mezclado."
+            "No he podido reconocer los encabezados de "
+            "las novedades. No publicaré contenido incompleto.\n"
+            f"Texto encontrado:\n{notes[:1500]}"
         )
 
     updates = []
 
     for index, heading in enumerate(headings):
-        version = int(heading.group("version"))
-        title = heading.group("title").strip()
-        date = heading.group("date").strip()
-
-        start = heading.end()
         end = (
-            headings[index + 1].start()
+            headings[index + 1]["start"]
             if index + 1 < len(headings)
             else len(notes)
         )
 
-        description = notes[start:end].strip()
+        description = notes[heading["end"]:end].strip()
 
-        # Limpieza de posibles separadores.
         description = re.sub(
             r"^[\s·|—-]+", "", description
         ).strip()
@@ -119,19 +157,26 @@ def read_updates():
 
         if len(description) < 10:
             raise RuntimeError(
-                f"El contenido de la versión {version} parece incompleto."
+                f"Contenido incompleto en v{heading['version']}."
             )
 
         updates.append({
-            "version": version,
-            "title": title,
-            "date": date,
+            "version": heading["version"],
+            "title": heading["title"],
+            "date": heading["date"],
             "notes": description
         })
 
-    # Evita versiones repetidas y ordena de más antigua a más reciente.
-    unique = {item["version"]: item for item in updates}
-    updates = sorted(unique.values(), key=lambda x: x["version"])
+    # Eliminar duplicados y ordenar correctamente.
+    unique = {
+        version_key(item["version"]): item
+        for item in updates
+    }
+
+    updates = sorted(
+        unique.values(),
+        key=lambda x: version_key(x["version"])
+    )
 
     return updates
 
@@ -142,7 +187,6 @@ def send_discord(update):
     date = update["date"]
     notes = update["notes"]
 
-    # Discord admite hasta 4096 caracteres por descripción.
     chunks = [
         notes[i:i + 3900]
         for i in range(0, len(notes), 3900)
@@ -163,7 +207,9 @@ def send_discord(update):
                 "description": chunk,
                 "color": 0x5865F2,
                 "footer": {
-                    "text": f"{date} · Novedades oficiales de PokéTile"
+                    "text": (
+                        f"{date} · Novedades oficiales de PokéTile"
+                    )
                 }
             }]
         }
@@ -173,6 +219,7 @@ def send_discord(update):
             json=payload,
             timeout=30
         )
+
         response.raise_for_status()
 
     print(f"Publicado correctamente PokéTile v{version}.")
@@ -182,6 +229,7 @@ def main():
     updates = read_updates()
 
     state = {}
+
     if STATE_FILE.exists():
         try:
             state = json.loads(
@@ -195,24 +243,26 @@ def main():
     previous = state.get("version")
 
     if previous is None:
-        latest = max(item["version"] for item in updates)
+        latest = updates[-1]["version"]
+
         print(
             f"Primera ejecución: guardo v{latest} "
-            "como referencia sin publicar parches antiguos."
+            "como referencia sin publicar versiones antiguas."
         )
 
     else:
-        previous = int(previous)
+        previous_key = version_key(previous)
 
         new_updates = [
             item for item in updates
-            if item["version"] > previous
+            if version_key(item["version"]) > previous_key
         ]
 
         if not new_updates:
             print(
-                f"Sin cambios nuevos. Última versión conocida: v{previous}."
+                f"Sin novedades. Última versión conocida: v{previous}."
             )
+
         else:
             print(
                 f"Detectadas {len(new_updates)} versiones nuevas."
@@ -221,7 +271,7 @@ def main():
             for update in new_updates:
                 send_discord(update)
 
-    latest = max(item["version"] for item in updates)
+    latest = updates[-1]["version"]
 
     STATE_FILE.write_text(
         json.dumps(
@@ -240,6 +290,3 @@ if __name__ == "__main__":
         print(f"ERROR: {exc}", file=sys.stderr)
         raise
 
-    except Exception as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        raise
